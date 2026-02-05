@@ -1,0 +1,850 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "typer>=0.12",
+#     "dbus-fast>=2.0",
+#     "httpx>=0.27",
+#     "rich>=13.7",
+#     "tomli>=2.0;python_version<'3.11'",
+# ]
+# ///
+"""
+llmgm - Automatically free GPU VRAM for gaming on Linux
+
+Monitors Feral Interactive's GameMode via D-Bus and automatically unloads
+LLM models when games start, then reloads them when gaming ends.
+
+Supports Ollama and llama.cpp backends.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+import httpx
+import typer
+from rich import print as rprint
+from rich.console import Console
+
+app = typer.Typer(
+    name="llmgm",
+    help="Automatically free GPU VRAM for gaming by unloading LLM models",
+    add_completion=False,
+    no_args_is_help=True,
+)
+console = Console()
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+DEFAULT_CONFIG = """\
+# llmgm configuration
+# https://github.com/jdoss/llmgm
+
+[general]
+# Active backend: "ollama" or "llama-cpp"
+active_backend = "ollama"
+
+# Reload delay in seconds after gaming ends
+# Waits this long before reloading LLM, in case you start another game
+# Set to 0 to reload immediately when gaming ends
+debounce_seconds = 300
+
+[ollama]
+# Ollama server URL
+host = "http://localhost:11434"
+
+# Model to load/unload (must already be pulled)
+model = "llama3.2:latest"
+
+# How long to keep model loaded after last request
+# Examples: "5m", "1h", "24h", "-1" (forever)
+keep_alive = "24h"
+
+# Optional API key for authenticated Ollama servers
+# Can also be set via OLLAMA_API_KEY environment variable
+api_key = ""
+
+[llama-cpp]
+# llama.cpp server URL
+host = "http://localhost:8080"
+
+# Systemd user service name to start/stop
+# Set to empty string if not using systemd
+service_name = "llama-cpp.service"
+"""
+
+
+def get_config_dir() -> Path:
+    """Get XDG config directory."""
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "")
+    if xdg_config:
+        return Path(xdg_config) / "llmgm"
+    return Path.home() / ".config" / "llmgm"
+
+
+def get_config_path() -> Path:
+    """Get path to config file."""
+    return get_config_dir() / "config.toml"
+
+
+def load_config() -> dict:
+    """Load configuration from TOML file."""
+    config_path = get_config_path()
+    
+    if not config_path.exists():
+        return {}
+    
+    try:
+        if sys.version_info >= (3, 11):
+            import tomllib
+        else:
+            import tomli as tomllib
+        
+        with open(config_path, "rb") as f:
+            return tomllib.load(f)
+    except Exception as e:
+        rprint(f"[yellow]Warning:[/yellow] Failed to load config: {e}")
+        return {}
+
+
+def get_config() -> dict:
+    """Get merged configuration from file and environment variables."""
+    cfg = load_config()
+    
+    # Defaults
+    config = {
+        "active_backend": "ollama",
+        "debounce_seconds": 300,
+        "ollama": {
+            "host": "http://localhost:11434",
+            "model": "llama3.2:latest",
+            "keep_alive": "24h",
+            "api_key": "",
+        },
+        "llama_cpp": {
+            "host": "http://localhost:8080",
+            "service_name": "llama-cpp.service",
+        },
+    }
+    
+    # Merge file config
+    if "general" in cfg:
+        config["active_backend"] = cfg["general"].get("active_backend", config["active_backend"])
+        config["debounce_seconds"] = cfg["general"].get("debounce_seconds", config["debounce_seconds"])
+    
+    if "ollama" in cfg:
+        config["ollama"].update(cfg["ollama"])
+    
+    if "llama-cpp" in cfg:
+        config["llama_cpp"].update(cfg["llama-cpp"])
+    
+    # Environment variable overrides
+    if os.environ.get("LLM_GAMEMODE_BACKEND"):
+        config["active_backend"] = os.environ["LLM_GAMEMODE_BACKEND"]
+    if os.environ.get("LLM_GAMEMODE_DEBOUNCE"):
+        config["debounce_seconds"] = int(os.environ["LLM_GAMEMODE_DEBOUNCE"])
+    
+    if os.environ.get("OLLAMA_HOST"):
+        config["ollama"]["host"] = os.environ["OLLAMA_HOST"]
+    if os.environ.get("OLLAMA_MODEL"):
+        config["ollama"]["model"] = os.environ["OLLAMA_MODEL"]
+    if os.environ.get("OLLAMA_KEEP_ALIVE"):
+        config["ollama"]["keep_alive"] = os.environ["OLLAMA_KEEP_ALIVE"]
+    if os.environ.get("OLLAMA_API_KEY"):
+        config["ollama"]["api_key"] = os.environ["OLLAMA_API_KEY"]
+    
+    if os.environ.get("LLAMA_CPP_HOST"):
+        config["llama_cpp"]["host"] = os.environ["LLAMA_CPP_HOST"]
+    if os.environ.get("LLAMA_CPP_SERVICE"):
+        config["llama_cpp"]["service_name"] = os.environ["LLAMA_CPP_SERVICE"]
+    
+    return config
+
+
+def save_active_backend(backend: str) -> bool:
+    """Update active_backend in config file."""
+    config_path = get_config_path()
+    
+    if not config_path.exists():
+        rprint(f"[red]Error:[/red] Config file not found. Run 'llmgm init' first.")
+        return False
+    
+    content = config_path.read_text()
+    lines = content.splitlines()
+    
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("active_backend"):
+            # Preserve indentation
+            indent = len(line) - len(line.lstrip())
+            lines[i] = " " * indent + f'active_backend = "{backend}"'
+            break
+    
+    config_path.write_text("\n".join(lines) + "\n")
+    return True
+
+
+def log(msg: str):
+    """Log message with timestamp."""
+    rprint(f"[dim]{time.strftime('%H:%M:%S')}[/dim] {msg}")
+
+
+# ---------------------------------------------------------------------------
+# Systemd Helpers
+# ---------------------------------------------------------------------------
+
+
+def run_systemctl(action: str, service: str = "") -> bool:
+    """Run systemctl command for a user service."""
+    try:
+        cmd = ["systemctl", "--user", action]
+        if service:
+            cmd.append(service)
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+def is_service_active(service: str) -> bool:
+    """Check if a systemd user service is active."""
+    if not service:
+        return False
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "is-active", service],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return result.stdout.strip() == "active"
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Ollama Backend
+# ---------------------------------------------------------------------------
+
+
+def ollama_get_headers(config: dict) -> dict:
+    """Get HTTP headers for Ollama API."""
+    headers = {"Content-Type": "application/json"}
+    api_key = config["ollama"]["api_key"]
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
+def ollama_is_available(config: dict) -> bool:
+    """Check if Ollama is available."""
+    try:
+        resp = httpx.get(
+            f"{config['ollama']['host']}/api/tags",
+            headers=ollama_get_headers(config),
+            timeout=5,
+        )
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
+def ollama_load_model(config: dict) -> bool:
+    """Load Ollama model into GPU memory."""
+    try:
+        resp = httpx.post(
+            f"{config['ollama']['host']}/api/generate",
+            headers=ollama_get_headers(config),
+            json={
+                "model": config["ollama"]["model"],
+                "prompt": "",
+                "keep_alive": config["ollama"]["keep_alive"],
+            },
+            timeout=300,
+        )
+        resp.raise_for_status()
+        return True
+    except Exception as e:
+        log(f"[red]Ollama load failed:[/red] {e}")
+        return False
+
+
+def ollama_unload_model(config: dict) -> bool:
+    """Unload Ollama model from GPU memory."""
+    try:
+        resp = httpx.post(
+            f"{config['ollama']['host']}/api/generate",
+            headers=ollama_get_headers(config),
+            json={"model": config["ollama"]["model"], "keep_alive": 0},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        return True
+    except Exception as e:
+        log(f"[red]Ollama unload failed:[/red] {e}")
+        return False
+
+
+def ollama_get_running_models(config: dict) -> list:
+    """Get list of running Ollama models."""
+    try:
+        resp = httpx.get(
+            f"{config['ollama']['host']}/api/ps",
+            headers=ollama_get_headers(config),
+            timeout=5,
+        )
+        resp.raise_for_status()
+        return resp.json().get("models", [])
+    except Exception:
+        return []
+
+
+# ---------------------------------------------------------------------------
+# llama.cpp Backend
+# ---------------------------------------------------------------------------
+
+
+def llama_cpp_is_available(config: dict) -> bool:
+    """Check if llama.cpp server is available."""
+    try:
+        resp = httpx.get(f"{config['llama_cpp']['host']}/v1/models", timeout=5)
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
+def llama_cpp_get_model_info(config: dict) -> Optional[dict]:
+    """Get info about the loaded llama.cpp model."""
+    try:
+        resp = httpx.get(f"{config['llama_cpp']['host']}/v1/models", timeout=5)
+        if resp.status_code == 200:
+            data = resp.json()
+            models = data.get("data", [])
+            if models:
+                return models[0]
+    except Exception:
+        pass
+    return None
+
+
+def llama_cpp_stop(config: dict) -> bool:
+    """Stop llama.cpp service to free GPU VRAM."""
+    service = config["llama_cpp"]["service_name"]
+    if not service:
+        log("[yellow]No llama.cpp service configured[/yellow]")
+        return False
+    
+    if run_systemctl("stop", service):
+        for _ in range(10):
+            if not is_service_active(service):
+                return True
+            time.sleep(0.5)
+    return not is_service_active(service)
+
+
+def llama_cpp_start(config: dict) -> bool:
+    """Start llama.cpp service."""
+    service = config["llama_cpp"]["service_name"]
+    if not service:
+        log("[yellow]No llama.cpp service configured[/yellow]")
+        return False
+    
+    if run_systemctl("start", service):
+        for _ in range(90):
+            if llama_cpp_is_available(config):
+                return True
+            time.sleep(2)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def init():
+    """Initialize configuration file."""
+    config_dir = get_config_dir()
+    config_path = get_config_path()
+    
+    config_dir.mkdir(parents=True, exist_ok=True)
+    
+    if config_path.exists():
+        rprint(f"[yellow]Config already exists:[/yellow] {config_path}")
+        rprint("Edit it manually or delete it to regenerate.")
+        return
+    
+    config_path.write_text(DEFAULT_CONFIG)
+    rprint(f"[green]Created config:[/green] {config_path}")
+    rprint("\nEdit the config file to set your backend and model preferences.")
+
+
+@app.command()
+def status():
+    """Show status of LLM backends and GameMode."""
+    config = get_config()
+    active = config["active_backend"]
+    
+    # Header
+    rprint(f"\n[bold]Active Backend:[/bold] [cyan]{active}[/cyan]")
+    rprint(f"[dim]Config: {get_config_path()}[/dim]")
+    
+    # Ollama Status
+    is_active = active == "ollama"
+    marker = "[cyan]>[/cyan] " if is_active else "  "
+    rprint(f"\n{marker}[bold]Ollama[/bold]" + (" [cyan](active)[/cyan]" if is_active else ""))
+    rprint(f"    Host: {config['ollama']['host']}")
+    rprint(f"    Model: {config['ollama']['model']}")
+    
+    if ollama_is_available(config):
+        running = ollama_get_running_models(config)
+        if running:
+            for m in running:
+                vram_gb = m.get("size_vram", 0) / 1e9
+                rprint(f"    Status: [green]loaded[/green] ({m['name']}, {vram_gb:.1f}GB VRAM)")
+        else:
+            rprint(f"    Status: [yellow]ready[/yellow] (no model loaded)")
+    else:
+        rprint(f"    Status: [red]unavailable[/red]")
+    
+    # llama.cpp Status
+    is_active = active == "llama-cpp"
+    marker = "[cyan]>[/cyan] " if is_active else "  "
+    rprint(f"\n{marker}[bold]llama.cpp[/bold]" + (" [cyan](active)[/cyan]" if is_active else ""))
+    rprint(f"    Host: {config['llama_cpp']['host']}")
+    
+    service = config["llama_cpp"]["service_name"]
+    if service:
+        rprint(f"    Service: {service}")
+        service_active = is_service_active(service)
+        if service_active and llama_cpp_is_available(config):
+            model_info = llama_cpp_get_model_info(config)
+            if model_info:
+                model_id = model_info.get("id", "unknown")
+                rprint(f"    Status: [green]running[/green] ({model_id})")
+            else:
+                rprint(f"    Status: [green]running[/green]")
+        elif service_active:
+            rprint(f"    Status: [yellow]starting[/yellow]")
+        else:
+            rprint(f"    Status: [dim]stopped[/dim]")
+    else:
+        rprint(f"    Service: [dim]not configured[/dim]")
+    
+    # GameMode Status
+    rprint(f"\n  [bold]GameMode[/bold]")
+    try:
+        import asyncio
+        from dbus_fast.aio import MessageBus
+
+        async def get_gamemode_status():
+            bus = await MessageBus().connect()
+            introspection = await bus.introspect(
+                "com.feralinteractive.GameMode", "/com/feralinteractive/GameMode"
+            )
+            proxy = bus.get_proxy_object(
+                "com.feralinteractive.GameMode",
+                "/com/feralinteractive/GameMode",
+                introspection,
+            )
+            iface = proxy.get_interface("com.feralinteractive.GameMode")
+            return await iface.get_client_count()
+
+        count = asyncio.run(get_gamemode_status())
+        if count > 0:
+            rprint(f"    Status: [yellow]gaming[/yellow] ({count} client(s))")
+        else:
+            rprint(f"    Status: [green]idle[/green]")
+    except Exception:
+        rprint(f"    Status: [dim]unavailable[/dim]")
+
+    rprint()
+
+
+@app.command()
+def use(
+    backend: str = typer.Argument(..., help="Backend to switch to: ollama or llama-cpp"),
+):
+    """Switch to a different backend, unloading the current one first."""
+    if backend not in ("ollama", "llama-cpp"):
+        rprint(f"[red]Error:[/red] Unknown backend '{backend}'. Use 'ollama' or 'llama-cpp'")
+        raise typer.Exit(1)
+    
+    config = get_config()
+    current = config["active_backend"]
+    
+    if backend == current:
+        rprint(f"[yellow]Already using {backend}[/yellow]")
+        return
+    
+    rprint(f"[bold]Switching from {current} to {backend}[/bold]\n")
+    
+    # Unload current backend
+    rprint(f"[blue]1. Unloading {current}...[/blue]")
+    if current == "llama-cpp":
+        service = config["llama_cpp"]["service_name"]
+        if service and is_service_active(service):
+            if llama_cpp_stop(config):
+                rprint(f"   [green]OK[/green] llama.cpp stopped")
+            else:
+                rprint(f"   [yellow]![/yellow] Failed to stop llama.cpp")
+        else:
+            rprint(f"   [dim]llama.cpp was not running[/dim]")
+    elif current == "ollama":
+        for m in ollama_get_running_models(config):
+            ollama_unload_model(config)
+        rprint(f"   [green]OK[/green] Ollama models unloaded")
+    
+    # Update config
+    rprint(f"\n[blue]2. Updating config...[/blue]")
+    if save_active_backend(backend):
+        rprint(f"   [green]OK[/green] Set active_backend = \"{backend}\"")
+    else:
+        rprint(f"   [red]X[/red] Failed to update config")
+        raise typer.Exit(1)
+    
+    # Reload config with new backend
+    config = get_config()
+    
+    # Load new backend
+    rprint(f"\n[blue]3. Loading {backend}...[/blue]")
+    if backend == "llama-cpp":
+        service = config["llama_cpp"]["service_name"]
+        if not service:
+            rprint(f"   [yellow]![/yellow] No llama.cpp service configured")
+        elif llama_cpp_start(config):
+            rprint(f"   [green]OK[/green] llama.cpp started")
+        else:
+            rprint(f"   [red]X[/red] Failed to start llama.cpp")
+            raise typer.Exit(1)
+    elif backend == "ollama":
+        if ollama_load_model(config):
+            rprint(f"   [green]OK[/green] Ollama model loaded ({config['ollama']['model']})")
+        else:
+            rprint(f"   [red]X[/red] Failed to load Ollama model")
+            raise typer.Exit(1)
+    
+    rprint(f"\n[green]Successfully switched to {backend}[/green]")
+
+
+@app.command()
+def load():
+    """Load the active backend's model into GPU memory."""
+    config = get_config()
+    active = config["active_backend"]
+    
+    rprint(f"[bold]Loading {active}[/bold]\n")
+    
+    if active == "llama-cpp":
+        service = config["llama_cpp"]["service_name"]
+        if not service:
+            rprint("[yellow]![/yellow] No llama.cpp service configured")
+            return
+        rprint(f"Starting {service}...")
+        if llama_cpp_start(config):
+            rprint(f"[green]OK[/green] llama.cpp started and ready")
+        else:
+            rprint(f"[red]X[/red] Failed to start llama.cpp")
+            raise typer.Exit(1)
+    elif active == "ollama":
+        model = config["ollama"]["model"]
+        rprint(f"Loading Ollama model: {model}...")
+        if ollama_load_model(config):
+            rprint(f"[green]OK[/green] Ollama model loaded")
+        else:
+            rprint(f"[red]X[/red] Failed to load Ollama model")
+            raise typer.Exit(1)
+    else:
+        rprint(f"[red]X[/red] Unknown backend: {active}")
+        raise typer.Exit(1)
+
+
+@app.command()
+def unload(
+    all_backends: bool = typer.Option(False, "--all", "-a", help="Unload all backends"),
+):
+    """Unload models to free GPU VRAM."""
+    config = get_config()
+    
+    if all_backends:
+        rprint("[bold]Unloading all backends[/bold]\n")
+        
+        service = config["llama_cpp"]["service_name"]
+        if service and is_service_active(service):
+            rprint("Stopping llama.cpp...")
+            if llama_cpp_stop(config):
+                rprint("[green]OK[/green] llama.cpp stopped")
+            else:
+                rprint("[yellow]![/yellow] Failed to stop llama.cpp")
+        
+        if ollama_is_available(config):
+            rprint("Unloading Ollama models...")
+            ollama_unload_model(config)
+            rprint("[green]OK[/green] Ollama models unloaded")
+        
+        rprint("\n[green]GPU VRAM freed[/green]")
+        return
+    
+    active = config["active_backend"]
+    rprint(f"[bold]Unloading {active}[/bold]\n")
+    
+    if active == "llama-cpp":
+        service = config["llama_cpp"]["service_name"]
+        if service and is_service_active(service):
+            rprint("Stopping llama.cpp...")
+            if llama_cpp_stop(config):
+                rprint("[green]OK[/green] llama.cpp stopped")
+            else:
+                rprint("[yellow]![/yellow] Failed to stop llama.cpp")
+        else:
+            rprint("[dim]llama.cpp was not running[/dim]")
+    elif active == "ollama":
+        model = config["ollama"]["model"]
+        rprint(f"Unloading Ollama model: {model}...")
+        if ollama_unload_model(config):
+            rprint("[green]OK[/green] Ollama model unloaded")
+        else:
+            rprint("[yellow]![/yellow] Ollama model was not loaded")
+    else:
+        rprint(f"[red]X[/red] Unknown backend: {active}")
+
+
+@app.command()
+def install():
+    """Install the GameMode monitor as a systemd user service."""
+    service_name = "llmgm.service"
+    systemd_dir = Path.home() / ".config" / "systemd" / "user"
+    service_path = systemd_dir / service_name
+    script_path = Path(__file__).resolve()
+    
+    # Find uv in PATH
+    uv_path = shutil.which("uv")
+    if not uv_path:
+        rprint("[red]Error:[/red] 'uv' not found in PATH")
+        rprint("Install uv: https://docs.astral.sh/uv/getting-started/installation/")
+        raise typer.Exit(1)
+    
+    # Check config exists
+    if not get_config_path().exists():
+        rprint("[yellow]Warning:[/yellow] No config file found. Run 'llmgm init' first.")
+    
+    systemd_dir.mkdir(parents=True, exist_ok=True)
+    
+    service_content = f"""\
+[Unit]
+Description=llmgm - Auto unload/load LLM models for gaming
+Documentation=https://github.com/jdoss/llmgm
+After=graphical-session.target
+Wants=gamemoded.service
+
+[Service]
+Type=simple
+ExecStart={uv_path} run --script {script_path} monitor
+Restart=on-failure
+RestartSec=10
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=llmgm
+
+[Install]
+WantedBy=default.target
+"""
+    
+    service_path.write_text(service_content)
+    rprint(f"[green]OK[/green] Installed {service_path}")
+    
+    # Reload systemd
+    if run_systemctl("daemon-reload", ""):
+        rprint("[green]OK[/green] Reloaded systemd")
+    
+    rprint(f"""
+[bold]To enable the service:[/bold]
+  systemctl --user enable --now {service_name}
+
+[bold]To check status:[/bold]
+  systemctl --user status {service_name}
+  journalctl --user -u {service_name} -f
+
+[bold]To disable:[/bold]
+  systemctl --user disable --now {service_name}
+""")
+
+
+@app.command()
+def uninstall():
+    """Uninstall the systemd user service."""
+    service_name = "llmgm.service"
+    service_path = Path.home() / ".config" / "systemd" / "user" / service_name
+    
+    # Stop and disable if running
+    run_systemctl("disable", service_name)
+    run_systemctl("stop", service_name)
+    
+    if service_path.exists():
+        service_path.unlink()
+        rprint(f"[green]OK[/green] Removed {service_path}")
+    else:
+        rprint(f"[yellow]![/yellow] Service file not found")
+    
+    run_systemctl("daemon-reload", "")
+    rprint("[green]OK[/green] Service uninstalled")
+
+
+@app.command()
+def monitor():
+    """
+    Start the GameMode D-Bus monitor (runs in foreground).
+
+    Automatically unloads the active backend when gaming starts
+    and reloads it when gaming ends. Usually run via systemd service.
+    """
+    import asyncio
+
+    config = get_config()
+    active = config["active_backend"]
+
+    rprint("[bold]LLM GameMode Monitor[/bold]")
+    rprint(f"  Active backend: [cyan]{active}[/cyan]")
+    if active == "ollama":
+        rprint(f"  Model: {config['ollama']['model']}")
+    elif active == "llama-cpp":
+        rprint(f"  Service: {config['llama_cpp']['service_name']}")
+    rprint(f"  Debounce: {config['debounce_seconds']}s")
+    rprint()
+
+    try:
+        from dbus_fast.aio import MessageBus
+        from dbus_fast import BusType
+    except ImportError:
+        rprint("[red]Error:[/red] dbus-fast not available")
+        raise typer.Exit(1)
+
+    def do_unload():
+        """Unload active backend for gaming."""
+        log(f"[yellow]GameMode activated[/yellow] - unloading {active}")
+        
+        if active == "llama-cpp":
+            service = config["llama_cpp"]["service_name"]
+            if service and is_service_active(service):
+                if llama_cpp_stop(config):
+                    log("[green]llama.cpp stopped[/green]")
+                else:
+                    log("[red]Failed to stop llama.cpp[/red]")
+        elif active == "ollama":
+            if ollama_is_available(config):
+                ollama_unload_model(config)
+                log("[green]Ollama model unloaded[/green]")
+        
+        log("[green]GPU VRAM freed for gaming[/green]")
+
+    def do_load():
+        """Load active backend after gaming."""
+        log(f"[blue]GameMode deactivated[/blue] - loading {active}")
+        
+        if active == "llama-cpp":
+            if llama_cpp_start(config):
+                log("[green]llama.cpp started[/green]")
+            else:
+                log("[red]Failed to start llama.cpp[/red]")
+        elif active == "ollama":
+            if ollama_load_model(config):
+                log("[green]Ollama model loaded[/green]")
+            else:
+                log("[red]Failed to load Ollama model[/red]")
+        
+        log("[green]LLM ready[/green]")
+
+    async def run_monitor():
+        try:
+            bus = await MessageBus(bus_type=BusType.SESSION).connect()
+        except Exception as e:
+            rprint(f"[red]Error:[/red] Cannot connect to D-Bus: {e}")
+            raise typer.Exit(1)
+
+        try:
+            introspection = await bus.introspect(
+                "com.feralinteractive.GameMode", "/com/feralinteractive/GameMode"
+            )
+            proxy = bus.get_proxy_object(
+                "com.feralinteractive.GameMode",
+                "/com/feralinteractive/GameMode",
+                introspection,
+            )
+            iface = proxy.get_interface("com.feralinteractive.GameMode")
+            props_iface = proxy.get_interface("org.freedesktop.DBus.Properties")
+        except Exception as e:
+            rprint(f"[red]Error:[/red] Cannot connect to GameMode: {e}")
+            rprint("[dim]Make sure gamemode is installed and gamemoded is running[/dim]")
+            raise typer.Exit(1)
+
+        initial_count = await iface.get_client_count()
+        was_gaming = initial_count > 0
+        debounce = config["debounce_seconds"]
+        pending_load_task = None
+        
+        log(f"Initial state: {'gaming' if was_gaming else 'idle'} (clients={initial_count})")
+        log(f"Reload debounce: {debounce}s")
+        
+        # If a game is already running at startup, unload immediately
+        if was_gaming:
+            log("[yellow]Game already running - unloading LLM[/yellow]")
+            do_unload()
+        
+        log("Listening for GameMode signals...")
+
+        async def delayed_load():
+            """Wait for debounce period then reload LLM."""
+            log(f"[dim]Waiting {debounce}s before reloading (in case another game starts)...[/dim]")
+            await asyncio.sleep(debounce)
+            do_load()
+
+        def on_properties_changed(interface_name, changed_properties, invalidated):
+            nonlocal was_gaming, pending_load_task
+            if "ClientCount" not in changed_properties:
+                return
+
+            count = changed_properties["ClientCount"].value
+            is_gaming = count > 0
+
+            if is_gaming == was_gaming:
+                return
+
+            if is_gaming:
+                # Gaming started - unload immediately
+                # Cancel any pending reload
+                if pending_load_task and not pending_load_task.done():
+                    pending_load_task.cancel()
+                    log("[dim]Cancelled pending reload[/dim]")
+                do_unload()
+            else:
+                # Gaming ended - schedule reload after debounce
+                # This allows cancellation if another game starts quickly
+                pending_load_task = asyncio.create_task(delayed_load())
+
+            was_gaming = is_gaming
+
+        props_iface.on_properties_changed(on_properties_changed)
+        await bus.wait_for_disconnect()
+
+    try:
+        asyncio.run(run_monitor())
+    except KeyboardInterrupt:
+        rprint("\n[dim]Shutting down...[/dim]")
+
+
+if __name__ == "__main__":
+    app()
